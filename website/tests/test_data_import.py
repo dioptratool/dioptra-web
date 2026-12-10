@@ -10,6 +10,7 @@ from openpyxl import Workbook
 from website.data_loading.cost_line_items import load_cost_line_items_from_file
 from website.data_loading.transaction_templates.base import CANONICAL_TRANSACTION_FIELDS
 from website.data_loading.transactions import get_transactions_data_store_count, load_transactions
+from website.data_loading.utils import cast_and_handle_numeric_strings
 from website.models import Settings
 from website.tests.factories import AnalysisFactory, CountryFactory
 from website.tests.utils import import_test_transaction_store
@@ -44,25 +45,54 @@ def _save_the_children_upload():
 def _transaction_upload(**field_values):
     """A one-row transaction upload in the Dioptra default layout."""
 
-    row = {
-        "transaction_date": "2015-01-01",
-        "country_code": "JO",
-        "grant_code": "9116",
-        "budget_line_code": "200",
-        "account_code": "300",
-        "currency_code": "USD",
-        "budget_line_description": "Budget line",
-        "amount": "123.45",
-        **field_values,
-    }
+    return _transactions_upload(field_values)
+
+
+def _transactions_upload(*rows):
+    """A transaction upload in the Dioptra default layout, one row per dict of field values."""
+
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.append(CANONICAL_TRANSACTION_FIELDS)
-    worksheet.append([row.get(field_name, "") for field_name in CANONICAL_TRANSACTION_FIELDS])
+    for field_values in rows:
+        row = {
+            "transaction_date": "2015-01-01",
+            "country_code": "JO",
+            "grant_code": "9116",
+            "budget_line_code": "200",
+            "account_code": "300",
+            "currency_code": "USD",
+            "budget_line_description": "Budget line",
+            "amount": "123.45",
+            **field_values,
+        }
+        worksheet.append([row.get(field_name, "") for field_name in CANONICAL_TRANSACTION_FIELDS])
     upload = BytesIO()
     workbook.save(upload)
     upload.seek(0)
     return upload
+
+
+class TestCastAndHandleNumericStrings:
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            ("100.0", "100"),
+            ("2.0", "2"),
+            ("2.00", "2"),
+            ("100", "100"),
+        ],
+    )
+    def test_whole_numbers_lose_the_decimal_part_excel_adds(self, value, expected):
+        assert cast_and_handle_numeric_strings(value) == expected
+
+    @pytest.mark.parametrize("value", ["2.1", "2.09", "2.10", "2.11", "2.12", "4.1", "4.10"])
+    def test_codes_with_a_decimal_part_are_kept_as_entered(self, value):
+        assert cast_and_handle_numeric_strings(value) == value
+
+    @pytest.mark.parametrize("value", ["1.1.3", "Blank", "2.09 - Program Officer", "Infinity", ""])
+    def test_text_that_is_not_a_number_is_kept_as_entered(self, value):
+        assert cast_and_handle_numeric_strings(value) == value
 
 
 @pytest.mark.django_db
@@ -298,6 +328,46 @@ class TestTransactionUpload:
 
         # Use getattr to fetch the desired field, then compare with the expected value
         assert getattr(first_item, field) == value
+
+    def test_budget_line_codes_with_a_decimal_part_become_separate_cost_items(
+        self, _analysis_for_transactions
+    ):
+        """Budget lines 2.09 and 2.10 are different lines, so neither is cut down to "2" and merged."""
+
+        upload = _transactions_upload(
+            {"budget_line_code": "2.09", "budget_line_description": "2.09 - Program Officer", "amount": "60"},
+            {"budget_line_code": "2.10", "budget_line_description": "2.10 - Program Manager", "amount": "40"},
+        )
+
+        succeeded, result = load_transactions(_analysis_for_transactions, f=upload)
+        assert succeeded, result["errors"]
+        _analysis_for_transactions.create_cost_line_items_from_transactions(result["imported_transactions"])
+
+        cost_line_items = _analysis_for_transactions.cost_line_items.values_list(
+            "budget_line_code", "budget_line_description", "total_cost"
+        )
+        assert sorted(cost_line_items) == [
+            ("2.09", "2.09 - Program Officer", Decimal("60.0000")),
+            ("2.10", "2.10 - Program Manager", Decimal("40.0000")),
+        ]
+        transactions = _analysis_for_transactions.transactions.values_list(
+            "budget_line_code", "cost_line_item__budget_line_code"
+        )
+        assert sorted(transactions) == [("2.09", "2.09"), ("2.10", "2.10")]
+
+    def test_a_grant_code_with_a_decimal_part_is_kept_as_entered(self):
+        """Grant 12.5 is a different grant from 12, so it is not cut down before it is validated."""
+
+        analysis = AnalysisFactory(
+            start_date=datetime.date(1970, 5, 1),
+            end_date=datetime.date(2025, 4, 30),
+            grants="12.5",
+        )
+
+        succeeded, result = load_transactions(analysis, f=_transaction_upload(grant_code="12.5"))
+
+        assert succeeded, result["errors"]
+        assert analysis.transactions.get().grant_code == "12.5"
 
     def test_load_data_from_xlsx_file_large_number(self):
         """
