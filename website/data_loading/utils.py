@@ -108,14 +108,19 @@ def cast_and_handle_numeric_strings(value):
     like a number, and it comes in as a float (i.e., 100.00).
 
     Here we try catch those occurrences
+
+    Only whole numbers are rewritten. A value with a real decimal part, like
+    a budget line code of 2.09 or 2.10, is a different code from 2 and is
+    returned exactly as entered.
     """
     if value is None:
         return value
     try:
-        value = str(int(float(value)))
+        number = float(value)
     except ValueError:
-        pass
-
+        return value
+    if number.is_integer():
+        return str(int(number))
     return value
 
 
