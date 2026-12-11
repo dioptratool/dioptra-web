@@ -184,10 +184,7 @@ def normalize_uploaded_transaction_file(
         # Excel stores all numbers as floats. This causes grants with values
         # like "9116" to be saved as "9116.0". Validation checks grant codes
         # before transaction_filter gets a chance to do the broader casting.
-        try:
-            fixed_row["grant_code"] = str(int(float(fixed_row["grant_code"])))
-        except (TypeError, ValueError):
-            pass
+        fixed_row["grant_code"] = cast_and_handle_numeric_strings(fixed_row["grant_code"])
         fixed_data.append(fixed_row)
 
     return True, fixed_data
