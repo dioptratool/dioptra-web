@@ -20,6 +20,7 @@ from ombucore.admin.widgets import FlatpickrDateWidget
 from website.currency import currency_symbol
 from website.models import AccountCodeDescription, CostLineItem, FieldLabelOverrides, Transaction
 from website.models.utils import load_field_label_override
+from website.step_search import amount_q, transaction_date_q
 
 # One entry of the "Add filter" menu: the bound form field, and the kind the chip script dispatches on.
 Facet = namedtuple("Facet", ["field", "kind"])
@@ -343,7 +344,6 @@ class CostLineItemStepFilterSet(AnalysisStepFilterSet):
 
     search = django_filters.CharFilter(
         label="Search",
-        method="keyword_search",
         widget=forms.TextInput(
             attrs={
                 "placeholder": "Enter keyword",
@@ -392,7 +392,8 @@ class CostLineItemStepFilterSet(AnalysisStepFilterSet):
         overrides = FieldLabelOverrides.get()
         if self.include_custom_fields:
             self._add_custom_field_filters("ci", analysis.cost_item_custom_fields, overrides)
-        if not analysis.has_transactions():
+        self.has_transactions = analysis.has_transactions()
+        if not self.has_transactions:
             for name in self.TRANSACTION_FACETS:
                 self.filters.pop(name, None)
         elif self.include_custom_fields:
@@ -439,15 +440,15 @@ class CostLineItemStepFilterSet(AnalysisStepFilterSet):
         cleaned = self.form.cleaned_data
         transaction_q = Q()
         for name, value in cleaned.items():
+            if name == "search":
+                continue  # Combined with the transaction facets below.
             if name in self.TRANSACTION_FACETS:
                 transaction_q &= self.filters[name].q(value)
             else:
                 queryset = self.filters[name].filter(queryset, value)
-        if transaction_q:
-            matching = Transaction.objects.filter(
-                analysis_id=self.analysis.pk, cost_line_item_id=OuterRef("pk")
-            ).filter(transaction_q)
-            queryset = queryset.filter(Exists(matching))
+        search = cleaned.get("search")
+        if search or transaction_q:
+            queryset = self._filter_search_and_transactions(queryset, search, transaction_q)
         if any(range_is_set(cleaned.get(name)) for name in self.AMOUNT_FILTERS):
             sensitive = AccountCodeDescription.objects.filter(sensitive_data=True).values("account_code")
             queryset = queryset.exclude(account_code__in=sensitive)
@@ -460,14 +461,37 @@ class CostLineItemStepFilterSet(AnalysisStepFilterSet):
             return [("", cost_item)]
         return [(_l("Cost item"), cost_item), (_l("Transaction"), transaction)]
 
-    def keyword_search(self, queryset, name, value):
-        return queryset.filter(
-            Q(site_code__icontains=value)
-            | Q(sector_code__icontains=value)
-            | Q(grant_code__icontains=value)
-            | Q(account_code__icontains=value)
-            | Q(budget_line_description__icontains=value)
+    def _filter_search_and_transactions(self, queryset, search, transaction_q):
+        matching = Transaction.objects.filter(
+            analysis_id=self.analysis.pk, cost_line_item_id=OuterRef("pk")
+        ).filter(transaction_q)
+        if not search:
+            return queryset.filter(Exists(matching))
+
+        item_match = (
+            Q(site_code__icontains=search)
+            | Q(sector_code__icontains=search)
+            | Q(grant_code__icontains=search)
+            | Q(account_code__icontains=search)
+            | Q(budget_line_description__icontains=search)
+            | amount_q("total_cost", search, self.analysis)
         )
+        if not self.has_transactions:
+            return queryset.filter(item_match)
+
+        transaction_match = (
+            Q(transaction_description__icontains=search)
+            | transaction_date_q(search)
+            | amount_q("amount_in_instance_currency", search, self.analysis)
+        )
+        if not transaction_q:
+            return queryset.filter(item_match | Exists(matching.filter(transaction_match)))
+
+        # A transaction must pass the facets and either it or its item must match the keyword.
+        # PostgreSQL can hash the matching IDs once instead of testing the item for every transaction.
+        item_ids = CostLineItem.objects.filter(item_match, analysis_id=self.analysis.pk).values("pk")
+        matches_either = Q(cost_line_item_id__in=item_ids) | transaction_match
+        return queryset.filter(Exists(matching.filter(matches_either)))
 
 
 class CategorizeCostTypeFilterSet(CostLineItemStepFilterSet):

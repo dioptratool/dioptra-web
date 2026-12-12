@@ -7,6 +7,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from bs4 import BeautifulSoup
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -209,6 +210,41 @@ def allocate_everything(analysis):
     for cost_line_item in analysis.cost_line_items.cost_type_category_items():
         for instance in analysis.interventioninstance_set.all():
             cost_line_item.set_allocation_for_intervention(instance, Decimal("100"))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("page_url", [categorize_url, allocate_url, subcomponents_url])
+def test_search_values_copied_from_the_table(defaults, client_with_admin, page_url):
+    analysis = make_analysis()
+    analysis.currency_code = "GBP"
+    analysis.save(update_fields=["currency_code"])
+    tx(analysis, "1234.5650", transaction_description="Vehicle hire", date=date(2025, 9, 7))
+    tx(analysis, "50", transaction_description="Fuel", date=date(2025, 10, 8))
+    tx(analysis, "200", site_code="S2", transaction_description="Rent", date=date(2025, 8, 9))
+    group(analysis)
+    analysis.cost_type_categories.update(confirmed=True)
+    allocate_everything(analysis)
+    SubcomponentCostAnalysisFactory(analysis=analysis)
+    item = item_for(analysis, site_code="S1")
+
+    details = client_with_admin.get(reverse("cost-line-item-transactions", kwargs={"pk": item.pk}))
+    assert details.status_code == 200
+    rows = BeautifulSoup(details.content, "html.parser").select("tr")
+    vehicle = next(row for row in rows if "Vehicle hire" in row.get_text())
+    url = page_url(analysis)
+    for selector in (
+        ".analysis-table__transaction-description",
+        ".analysis-table__description-cell",
+        ".analysis-table__amount-cell",
+    ):
+        term = vehicle.select_one(selector).get_text(strip=True)
+        response = client_with_admin.get(url, {"search": term})
+        assert response.status_code == 200
+        assert [row.pk for row in response.context["object_list"]] == [item.pk], term
+        assert "£1,284.56" in response.content.decode()
+
+    response = client_with_admin.get(url, {"search": "£1,284.56"})
+    assert [row.pk for row in response.context["object_list"]] == [item.pk]
 
 
 @pytest.mark.django_db

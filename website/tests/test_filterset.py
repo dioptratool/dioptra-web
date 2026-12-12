@@ -342,6 +342,118 @@ def items_a_b(analysis):
 
 
 @pytest.mark.django_db
+class TestStepSearch:
+    """The shared search box matches the cost item or one of its transactions."""
+
+    @pytest.mark.parametrize("filterset_class", ALL_STEP_FILTERSETS)
+    def test_description_is_case_insensitive_and_does_not_duplicate_items(
+        self, transaction_analysis, filterset_class
+    ):
+        a, b = items_a_b(transaction_analysis)
+        fs = build(filterset_class, transaction_analysis, search="fUeL")
+        assert pks(fs) == {a}
+        transaction_analysis.transactions.filter(transaction_description="Fuel").update(
+            transaction_description="Payroll adjustment"
+        )
+        fs = build(filterset_class, transaction_analysis, search="payroll")
+        assert pks(fs) == {a, b}
+        assert fs.qs.count() == 2
+
+    @pytest.mark.parametrize(
+        "term", ["Feb. 15, 2024", "feb", "Feb. 1", "15, 2024", "15-Feb-2024", "2024-02-15"]
+    )
+    def test_search_transaction_date(self, transaction_analysis, term):
+        a, _ = items_a_b(transaction_analysis)
+        assert pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search=term)) == {a}
+
+    def test_search_date_year_and_invalid_date(self, transaction_analysis):
+        assert pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search="2024")) == set(
+            items_a_b(transaction_analysis)
+        )
+        assert not pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search="Feb. 30, 2024"))
+
+    def test_transaction_amount_and_total_are_searched_separately(self, transaction_analysis, settings):
+        settings.ISO_CURRENCY_CODE = "EUR"
+        a, _ = items_a_b(transaction_analysis)
+        for term in ("€100.00", "€400.00", "400.00"):
+            assert pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search=term)) == {a}
+
+    def test_amount_matches_formatted_and_partial_input_without_transactions(self, analysis):
+        analysis.currency_code = "USD"
+        item = CostLineItemFactory(analysis=analysis, total_cost=Decimal("1234.5649"))
+        CostLineItemFactory(analysis=analysis, total_cost=Decimal("12.3451"))
+        for term in ("$1,234.56", "1,234", "1234.56", "234.5", "$1,2"):
+            fs = build(CategorizeCostTypeFilterSet, analysis, search=term)
+            assert pks(fs) == {item.pk}
+            assert "website_transaction" not in str(fs.qs.query)
+        assert not pks(build(CategorizeCostTypeFilterSet, analysis, search="€1,234.56"))
+
+    @pytest.mark.parametrize(
+        "amount,expected",
+        [("1234.5650", "$1,234.56"), ("1234.5750", "$1,234.58"), ("-1234.5650", "-$1,234.56")],
+    )
+    def test_rounding_matches_the_page_for_full_and_partial_amounts(self, analysis, amount, expected):
+        analysis.currency_code = "USD"
+        item = CostLineItemFactory(analysis=analysis, total_cost=Decimal(amount))
+        for term in (expected, expected[-5:]):
+            assert pks(build(CategorizeCostTypeFilterSet, analysis, search=term)) == {item.pk}
+        assert not pks(build(CategorizeCostTypeFilterSet, analysis, search="234.57"))
+        assert not pks(build(CategorizeCostTypeFilterSet, analysis, search="$1,234.57"))
+
+    def test_negative_amount_requires_the_right_sign_when_searching_with_a_symbol(self, analysis):
+        analysis.currency_code = "USD"
+        credit = CostLineItemFactory(analysis=analysis, total_cost=Decimal("-1234.56"))
+        debit = CostLineItemFactory(analysis=analysis, total_cost=Decimal("1234.56"))
+        for term in ("-$1,234.56", "-1234", "-$1,2"):
+            assert pks(build(CategorizeCostTypeFilterSet, analysis, search=term)) == {credit.pk}
+        assert pks(build(CategorizeCostTypeFilterSet, analysis, search="$1,234.56")) == {debit.pk}
+        assert pks(build(CategorizeCostTypeFilterSet, analysis, search="234.56")) == {credit.pk, debit.pk}
+
+    def test_currency_uses_the_instance_precision(self, analysis, settings):
+        settings.ISO_CURRENCY_CODE = "JPY"
+        item = CostLineItemFactory(analysis=analysis, total_cost=Decimal("1234.5"))
+        for term in ("¥1,234", "1,234"):
+            assert pks(build(CategorizeCostTypeFilterSet, analysis, search=term)) == {item.pk}
+        assert not pks(build(CategorizeCostTypeFilterSet, analysis, search="¥1,235"))
+
+    def test_only_the_amount_branches_exclude_sensitive_accounts(self, transaction_analysis):
+        transaction_analysis.currency_code = "USD"
+        AccountCodeDescriptionFactory(account_code="4100", sensitive_data=True)
+        a, _ = items_a_b(transaction_analysis)
+        for term in ("$100.00", "$400.00", "400.0", "100.0"):
+            assert not pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search=term))
+        for term in ("fuel", "S1", "Feb. 15, 2024"):
+            assert pks(build(CategorizeCostTypeFilterSet, transaction_analysis, search=term)) == {a}
+
+    def test_item_match_still_requires_a_transaction_satisfying_all_facets(self, transaction_analysis):
+        a, b = items_a_b(transaction_analysis)
+        for term, expected in [
+            ("payroll", {b}),
+            ("S1", {a}),
+            ("Salaries", {a, b}),
+            ("400.00", {a}),
+            ("100.00", set()),
+            ("Jan. 1, 2024", set()),
+        ]:
+            fs = build(
+                CategorizeCostTypeFilterSet, transaction_analysis, search=term, transaction_amount_min="300"
+            )
+            assert pks(fs) == expected
+            assert str(fs.qs.query).count("EXISTS") == 1
+        fs = build(
+            CategorizeCostTypeFilterSet, transaction_analysis, search="S1", transaction_amount_min="500"
+        )
+        assert not pks(fs)
+
+    def test_plain_text_search_uses_one_scoped_exists_and_skips_formatting(self, transaction_analysis):
+        fs = build(CategorizeCostTypeFilterSet, transaction_analysis, search="fuel")
+        sql = str(fs.qs.query)
+        assert sql.count("EXISTS") == 1
+        assert re.search(r'FROM "website_transaction" U0 WHERE \(U0\."analysis_id" = \d+ AND', sql), sql
+        assert "TO_CHAR" not in sql
+
+
+@pytest.mark.django_db
 class TestTransactionFacets:
     def test_absent_on_an_analysis_without_transactions(self, analysis):
         CostLineItemFactory(analysis=analysis)
